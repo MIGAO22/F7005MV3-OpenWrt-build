@@ -29,3 +29,8 @@ done
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages package/passwall-packages
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall package/passwall-luci
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall2 package/passwall2-luci
+
+# xray-core 26.11.9 起要求 Go 1.27，构建树是 Go 1.26.11；固定到 26.7.28（go 1.26）
+sed -i -e 's/^PKG_VERSION:=.*/PKG_VERSION:=26.7.28/' \
+       -e 's/^PKG_HASH:=.*/PKG_HASH:=a9afe86349c7bd3e6cae60125e62a5ada09d102e1a2760623e77c24a84dbfb46/' \
+       package/passwall-packages/xray-core/Makefile
