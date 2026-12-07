@@ -62,6 +62,8 @@ jobs:
           done
           echo "===== kmod/kernel nft symbols ====="
           grep -E "^CONFIG_PACKAGE_kmod-nft|^# CONFIG_PACKAGE_kmod-nft" .config | head -30
+          echo "===== device selection ====="
+          grep -E "^CONFIG_TARGET.*DEVICE|^# CONFIG_TARGET.*DEVICE" .config | head -20
           echo "===== package dirs ====="
           ls -d package/passwall* 2>/dev/null
           ls -d package/passwall-packages/* 2>/dev/null | head -15
