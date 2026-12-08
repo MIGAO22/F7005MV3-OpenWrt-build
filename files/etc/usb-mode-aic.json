@@ -1,0 +1,11 @@
+{
+	"messages" : [ ],
+	"devices" : {
+		"a69c:5721": {
+			"*": {
+				"mode": "StandardEject",
+				"msg": [  ]
+			}
+		}
+	}
+}
