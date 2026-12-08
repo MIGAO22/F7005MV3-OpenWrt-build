@@ -40,3 +40,7 @@ sed -i -e 's/^PKG_VERSION:=.*/PKG_VERSION:=26.7.28/' \
 mkdir -p target/linux/generic/pending-7.3
 cp "$GITHUB_WORKSPACE/patches/782-usb-net-rndis-zte-0581-rx-aggregation.patch" \
    target/linux/generic/pending-7.3/
+
+# aic8800 USB 驱动适配内核 7.x：补回被移除的 in_irq()/strncpy()
+cp "$GITHUB_WORKSPACE/patches/aic8800-090-kernel-7.x-compat.patch" \
+   package/kernel/aic8800/patches/
