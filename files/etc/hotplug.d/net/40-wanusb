@@ -1,0 +1,21 @@
+#!/bin/sh
+# USB 网络共享（手机 RNDIS/NCM/ECM、随身 WiFi）接入后绑定到 wanusb 并启动
+[ "$ACTION" = "add" ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+
+drv=$(basename "$(readlink "/sys/class/net/$INTERFACE/device/driver" 2>/dev/null)" 2>/dev/null)
+case "$drv" in
+	rndis_host|cdc_ether|cdc_ncm|huawei_cdc_ncm|ipheth) ;;
+	*) exit 0 ;;
+esac
+
+if [ "$(uci -q get network.wanusb.device)" != "$INTERFACE" ]; then
+	uci -q set network.wanusb=interface
+	uci -q set network.wanusb.device="$INTERFACE"
+	uci -q set network.wanusb.proto='dhcp'
+	uci -q set network.wanusb.metric='30'
+	uci commit network
+fi
+
+ifup wanusb 2>/dev/null
+exit 0

@@ -34,3 +34,9 @@ git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall2 packag
 sed -i -e 's/^PKG_VERSION:=.*/PKG_VERSION:=26.7.28/' \
        -e 's/^PKG_HASH:=.*/PKG_HASH:=a9afe86349c7bd3e6cae60125e62a5ada09d102e1a2760623e77c24a84dbfb46/' \
        package/passwall-packages/xray-core/Makefile
+
+# ===== USB WiFi（RT3573/AIC8800D80）与随身 WiFi RNDIS =====
+# ZTE 19d2:0581 随身 WiFi RNDIS RX 聚合补丁（针对内核 7.3.7 重新生成）
+mkdir -p target/linux/generic/pending-7.3
+cp "$GITHUB_WORKSPACE/patches/782-usb-net-rndis-zte-0581-rx-aggregation.patch" \
+   target/linux/generic/pending-7.3/

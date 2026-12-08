@@ -33,3 +33,8 @@ config interface 'wan6'
 	option device 'lan4'
 	option proto 'dhcpv6'
 
+
+config interface 'wanusb'
+	option device 'usb0'
+	option proto 'dhcp'
+	option metric '30'

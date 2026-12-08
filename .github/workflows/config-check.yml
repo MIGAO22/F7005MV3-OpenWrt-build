@@ -57,7 +57,27 @@ jobs:
             CONFIG_PACKAGE_luci-i18n-passwall-zh-cn \
             CONFIG_PACKAGE_luci-i18n-passwall2-zh-cn \
             CONFIG_PACKAGE_luci-compat \
-            CONFIG_PACKAGE_lua ; do
+            CONFIG_PACKAGE_lua \
+            CONFIG_PACKAGE_kmod-rt2800-usb \
+            CONFIG_PACKAGE_rt2800-usb-firmware \
+            CONFIG_PACKAGE_kmod-aic8800-usb \
+            CONFIG_PACKAGE_aic8800-usb-firmware \
+            CONFIG_PACKAGE_kmod-cfg80211 \
+            CONFIG_PACKAGE_kmod-mac80211 \
+            CONFIG_PACKAGE_kmod-usb-net \
+            CONFIG_PACKAGE_kmod-usb-net-rndis \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-huawei-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-ipheth \
+            CONFIG_PACKAGE_usb-modeswitch \
+            CONFIG_PACKAGE_usbmuxd \
+            CONFIG_PACKAGE_wpad-basic-mbedtls \
+            CONFIG_PACKAGE_wifi-scripts \
+            CONFIG_PACKAGE_wireless-regdb \
+            CONFIG_DRIVER_11AC_SUPPORT \
+            CONFIG_DRIVER_11AX_SUPPORT \
+            CONFIG_DRIVER_11BE_SUPPORT ; do
             grep -E "^${s}=|^# ${s} is not set" .config || echo "MISSING $s"
           done
           echo "===== kmod/kernel nft symbols ====="

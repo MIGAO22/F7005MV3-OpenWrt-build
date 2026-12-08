@@ -1,0 +1,13 @@
+#!/bin/sh
+# 首次启动：把 USB 网络共享接口（wanusb）加入防火墙 wan 区
+[ -f /etc/config/firewall ] || exit 0
+
+for s in $(uci -q show firewall | sed -n 's/^firewall\.\(@zone\[[0-9]*\]\)=zone$/\1/p'); do
+	[ "$(uci -q get "firewall.$s.name")" = "wan" ] || continue
+	uci -q get "firewall.$s.network" | grep -qw wanusb && exit 0
+	uci add_list "firewall.$s.network=wanusb"
+	uci commit firewall
+	exit 0
+done
+
+exit 0
