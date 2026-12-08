@@ -1,28 +1,10 @@
 #!/bin/sh
-# AIC8800D80 USB 网卡默认是 USB 存储模式，需要一次 SCSI 弹出才会变成无线设备。
-# aic_load_fw 用 filp_open() 读取 /lib/firmware，热插拔时运行在 kworker 上下文，
-# 它的根目录不是 overlay，读文件会失败；这里在用户态进程里重新 bind 一次。
+# AIC8800D80 USB 网卡：存储模式弹出 + 用户态重新下发固件，逻辑在 /usr/sbin/aic8800-switch
 [ "$ACTION" = "add" ] || exit 0
 case "$DEVPATH" in *:*) exit 0 ;; esac
-
 case "$PRODUCT" in
-"a69c/5721"*)
-	/sbin/usbmode -s -c /etc/usb-mode-aic.json >/dev/null 2>&1
-	;;
-"a69c/8d80"*)
-	drv=/sys/bus/usb/drivers/aic_load_fw
-	[ -d "$drv" ] || exit 0
-	dev=$(basename "/sys$DEVPATH")
-	for d in "$drv/$dev:1."*; do
-		[ -e "$d" ] || continue
-		echo "$(basename "$d")" > "$drv/unbind" 2>/dev/null
-	done
-	sleep 1
-	for d in "/sys$DEVPATH/$dev:1."*; do
-		[ -e "$d" ] || continue
-		echo "$(basename "$d")" > "$drv/bind" 2>/dev/null
-		sleep 2
-	done
+"a69c/5721"* | "a69c/8d80"*)
+	/usr/sbin/aic8800-switch "/sys$DEVPATH" >/dev/null 2>&1 &
 	;;
 esac
 exit 0

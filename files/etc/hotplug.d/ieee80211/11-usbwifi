@@ -1,0 +1,8 @@
+#!/bin/sh
+# phy 出现或消失后收敛 USB 无线网卡的 radio 配置（排在 10-wifi-detect 之后）
+[ "$ACTION" = "add" ] || [ "$ACTION" = "remove" ] || exit 0
+(
+	sleep 6
+	/usr/sbin/usbwifi-normalize
+) >/dev/null 2>&1 &
+exit 0
