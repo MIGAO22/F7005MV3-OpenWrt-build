@@ -1,0 +1,19 @@
+{
+	"luci-app-wifistick": {
+		"description": "Grant access to USB stick (RNDIS) status page",
+		"read": {
+			"file": {
+				"/usr/libexec/wifistick-status": [ "exec" ],
+				"/usr/libexec/wifistick-agg": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ],
+				"network.interface.wanusb": [ "status", "up", "down" ]
+			},
+			"uci": [ "network", "wifistick" ]
+		},
+		"write": {
+			"uci": [ "network", "wifistick" ]
+		}
+	}
+}

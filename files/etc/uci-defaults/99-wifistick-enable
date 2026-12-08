@@ -1,0 +1,4 @@
+#!/bin/sh
+# 首次开机启用聚合上限回写服务（开机把 wifistick.global.agg_kib 写回 rx_agg_kib）
+[ -x /etc/init.d/wifistick-agg ] && /etc/init.d/wifistick-agg enable
+exit 0
