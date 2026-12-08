@@ -1,4 +1,0 @@
-#!/bin/sh
-# 首次开机启用无线下行单播自愈服务
-[ -x /etc/init.d/wifi-watchdog ] && /etc/init.d/wifi-watchdog enable
-exit 0

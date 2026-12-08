@@ -1,12 +1,25 @@
 #!/bin/sh
-# ZTE 靶机默认 firewall.fullcone=1，且同时开着 flow_offloading_hw=1。
-# 这样 fw4 生成的 srcnat_wan 只有 "meta nfproto ipv4 fullcone"、没有 masquerade，
-# 实测路由器自己上网正常，但 LAN/手机 转发的连接全是 SYN_SENT 无回包。
-# 关掉 fullcone 退回普通 masquerade 后，客户端连接立刻能收到服务端回包。
+# ZTE 靶机默认 firewall：fullcone=1 且 flow_offloading_hw=1，两个都会让
+# “路由器自己能上网、客户端不能上网”：
+#   1) fullcone=1 时 fw4 生成的 srcnat_wan 只有 "meta nfproto ipv4 fullcone"、
+#      没有 masquerade，转发连接的源地址实际没被 NAT。
+#   2) flow_offloading_hw=1 会把转发的流卸载进硬件流表；USB 无线网卡（phyN-ap0）
+#      在 NPU 里绑成 vport 后这条卸载路径收不到回包，实测 WiFi 客户端连光猫本机
+#      都超时，而同一时刻有线客户端经同一个 NAT 出口正常。
+# 关掉这两项后实测：WiFi 1MB 下载 1.19s、访问光猫 0.14s、https 0.28s，
+# 软件流卸载（flow_offloading=1）保留，吞吐没有可见损失。
 [ -f /etc/config/firewall ] || exit 0
-[ "$(uci -q get firewall.@defaults[0].fullcone)" = "0" ] && exit 0
-uci set firewall.@defaults[0].fullcone='0'
-uci -q delete firewall.@defaults[0].fullcone6
+changed=0
+[ "$(uci -q get firewall.@defaults[0].fullcone)" = "0" ] || {
+	uci set firewall.@defaults[0].fullcone='0'
+	uci -q delete firewall.@defaults[0].fullcone6
+	changed=1
+}
+[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = "0" ] || {
+	uci set firewall.@defaults[0].flow_offloading_hw='0'
+	changed=1
+}
+[ "$changed" = "1" ] || exit 0
 uci commit firewall
 /etc/init.d/firewall restart >/dev/null 2>&1
 exit 0
