@@ -22,8 +22,8 @@
 工作方式：
 
 1. 平时只读 `/sys/class/net/lanN/carrier` 快照，**不摘口、不干扰 LAN**；
-2. 检测到某个口 carrier 0→1（刚插线）→ 立刻把它提成 `network.wan.device`，其余口写回 `network.@device[0].ports`，`ubus call network reload` 后点名 `network.interface.wan up`，拿到 DHCP 地址即定型；
-3. WAN 掉线超过 `down_grace` 秒 → 按 `wan_port`（上次成功的口）优先，依次把有载体的口提成 WAN 试探，谁拿到地址谁当 WAN；
+2. 检测到某个口 carrier 0→1（刚插线）→ 立刻把它提成 `network.wan.device`，其余口写回 `network.@device[0].ports`，`ubus call network reload` 后点名 `network.interface.wan up`，探测到上游即定型（判据见下表：DHCP 拿到地址 / PPPoE 拨通 / 静态地址且网关可达）；
+3. WAN 掉线超过 `down_grace` 秒 → 按 `wan_port`（上次成功的口）优先，依次把有载体的口提成 WAN 试探，谁探测到上游谁当 WAN；
 4. 所有口都没有上游 → 四口全部归 LAN 且 `network.wan.auto=0`（等价纯交换/AP 模式）。此时不受扫描限速：只要配置自相矛盾（WAN 口同时出现在 br-lan 列表里）或 WAN 口没载体，就立刻重扫纠偏。
 
 **关键实现约束（改这块代码前务必读）**：成员关系只能通过 UCI + netifd 修改。早期版本用 `ip link set ... master/nomaster` 手工摘口，会和 netifd 的桥成员记账打架，实测把 WAN 口留在了 br-lan 里——上级路由器两根线同时接进来就直接广播风暴。现在全部交给 netifd，插线到定型实测 1~4 秒。
