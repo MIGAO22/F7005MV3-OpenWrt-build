@@ -1,0 +1,4 @@
+#!/bin/sh
+# 首次开机启用有线口盲插服务
+[ -x /etc/init.d/port-blind ] && /etc/init.d/port-blind enable
+exit 0

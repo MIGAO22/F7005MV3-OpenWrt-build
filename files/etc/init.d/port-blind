@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# 有线口 WAN/LAN 盲插服务
+START=97
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance blind
+	procd_set_param command /usr/sbin/port-blind
+	procd_set_param respawn 3600 5 5
+	procd_set_param nice 10
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}

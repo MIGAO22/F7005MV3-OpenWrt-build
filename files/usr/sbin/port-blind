@@ -1,0 +1,232 @@
+#!/bin/sh
+# 有线口 WAN/LAN 盲插守护进程。
+#
+# 只处理 lan1~lan4：默认全部当 LAN，哪个口探测到上游（DHCP 能拿到地址）就把哪个口
+# 切成 WAN，其余口留在 br-lan；上游网线换到别的口时自动跟随。
+# 无线口（phyN-ap0）与 USB 出口（wanusb）完全不参与，不会被改动。
+#
+# 实现原则：成员关系只通过 UCI + netifd 改，绝不手工 ip link set master/nomaster。
+# 手工摘口会和 netifd 的桥成员记账打架，实测会把 WAN 口留在 br-lan 里造成广播风暴。
+BR=br-lan
+LOGF=/tmp/port-blind.log
+CMAP=/tmp/port-blind.carrier
+DOWN_SINCE=""
+LASTSCAN=0
+
+log() {
+	logger -t port-blind "$*" 2>/dev/null
+	echo "$(date '+%H:%M:%S') $*" >> $LOGF
+}
+
+g() { uci -q get "portblind.global.$1"; }
+
+ports() {
+	for d in /sys/class/net/lan[0-9]; do
+		[ -e "$d" ] || continue
+		basename "$d"
+	done
+}
+
+carrier() { [ "$(cat /sys/class/net/$1/carrier 2>/dev/null)" = 1 ]; }
+
+devsec() {
+	uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='$BR'\$/\1/p" | head -1
+}
+
+# uci 里该在桥里但实际不在的口
+bridge_missing() {
+	local q ds out=""
+	ds=$(devsec)
+	[ -n "$ds" ] || return 0
+	for q in $(uci -q get "network.$ds.ports" | tr -d "'"); do
+		[ -e "/sys/class/net/$BR/brif/$q" ] || out="$out $q"
+	done
+	echo $out
+}
+
+# wan.device 同时出现在 br-lan 端口列表里 = 配置自相矛盾，必须马上纠偏
+inconsistent() {
+	local ds cur q
+	cur=$(uci -q get network.wan.device)
+	[ -n "$cur" ] || return 1
+	ds=$(devsec)
+	[ -n "$ds" ] || return 1
+	for q in $(uci -q get "network.$ds.ports" | tr -d "'"); do
+		[ "$q" = "$cur" ] && return 0
+	done
+	return 1
+}
+
+wan_healthy() {
+	local st
+	st=$(ubus -t 5 call network.interface.wan status 2>/dev/null)
+	[ -n "$st" ] || return 1
+	[ "$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)" = true ] || return 1
+	[ -n "$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)" ]
+}
+
+# 把 $1 设为 WAN 口（none = 没有上游，四口全归 LAN），其余有线口留在 br-lan
+set_role() {
+	local p=$1 ds q auto
+	ds=$(devsec)
+	[ -n "$ds" ] || { log "找不到 $BR 的 device 段落，放弃"; return 1; }
+	if [ "$p" = "none" ]; then
+		auto=0
+	else
+		uci set network.wan.device="$p"
+		uci set network.wan6.device="$p"
+		auto=1
+	fi
+	uci -q delete network.wan.auto
+	uci -q delete network.wan6.auto
+	uci -q delete "network.$ds.ports"
+	for q in $(ports); do
+		[ "$q" = "$p" ] && continue
+		uci add_list "network.$ds.ports=$q"
+	done
+	if [ "$auto" = 0 ]; then
+		uci set network.wan.auto='0'
+		uci set network.wan6.auto='0'
+	fi
+	uci commit network
+	/usr/libexec/zx279133-wan-ports >/dev/null 2>&1
+	ubus call network reload >/dev/null 2>&1
+	[ "$auto" = 1 ] || return 0
+	# reload 不会把之前显式 down 过的口再拉起来，必须点名 up
+	ubus -t 5 call network.interface.wan up >/dev/null 2>&1
+	ubus -t 5 call network.interface.wan6 up >/dev/null 2>&1
+	return 0
+}
+
+wait_wan() {
+	local i=0 n=$1
+	while [ $i -lt "$n" ]; do
+		wan_healthy && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# 依次把候选口提成 WAN 试；成功返回 0
+try_ports() {
+	local list=$1 p
+	for p in $list; do
+		[ -e "/sys/class/net/$p" ] || continue
+		carrier "$p" || continue
+		log "尝试 $p 作为 WAN"
+		set_role "$p" || return 1
+		if wait_wan "${PROBE_TIMEOUT:-12}"; then
+			uci set portblind.global.wan_port="$p"
+			uci commit portblind
+			log "WAN 口 = $p，其余归 LAN"
+			return 0
+		fi
+		log "$p 无上游"
+	done
+	return 1
+}
+
+# 没有上游：四个口全部当 LAN，wan 不自动启动（等价纯交换/AP 模式）
+all_lan() {
+	[ "$(uci -q get network.wan.auto)" = "0" ] && [ -z "$(bridge_missing)" ] && return 0
+	set_role none
+	log "未检测到上游，四个口全部作为 LAN"
+}
+
+# 记录 carrier 快照，输出本次“刚刚插上”的口（0→1 边沿）
+rising_ports() {
+	local p cur prev out="" line
+	[ -f $CMAP ] || {
+		for p in $(ports); do
+			if carrier "$p"; then echo "$p=1" >> $CMAP; else echo "$p=0" >> $CMAP; fi
+		done
+		return 0
+	}
+	for p in $(ports); do
+		if carrier "$p"; then cur=1; else cur=0; fi
+		prev=$(sed -n "s|^$p=\(.*\)$|\1|p" $CMAP 2>/dev/null | head -1)
+		[ "$cur" = 1 ] && [ "$prev" != 1 ] && out="$out $p"
+		if grep -q "^$p=" $CMAP 2>/dev/null; then
+			[ "$(grep -m1 "^$p=" $CMAP)" = "$p=$cur" ] || {
+				grep -v "^$p=" $CMAP > $CMAP.n 2>/dev/null
+				echo "$p=$cur" >> $CMAP.n
+				mv $CMAP.n $CMAP
+			}
+		else
+			echo "$p=$cur" >> $CMAP
+		fi
+	done
+	echo $out
+}
+
+scan_all() {
+	local pref order="" seen="" p
+	ubus -t 5 call network.interface.wan down >/dev/null 2>&1
+	pref=$(g wan_port)
+	for p in $pref $(ports); do
+		[ -e "/sys/class/net/$p" ] || continue
+		case " $seen " in *" $p "*) continue ;; esac
+		seen="$seen $p"
+		order="$order $p"
+	done
+	try_ports "$order" && return 0
+	all_lan
+	return 1
+}
+
+while :; do
+	sleep 2
+	[ "$(g enabled)" = "1" ] || continue
+	[ "$(g mode)" = "auto" ] || continue
+	PROBE_TIMEOUT=$(g probe_timeout); [ -n "$PROBE_TIMEOUT" ] || PROBE_TIMEOUT=12
+	rescan=$(g rescan_interval); [ -n "$rescan" ] || rescan=300
+	grace=$(g down_grace); [ -n "$grace" ] || grace=8
+	interval=$(g scan_interval); [ -n "$interval" ] || interval=10
+
+	rising=$(rising_ports)
+
+	if wan_healthy; then
+		DOWN_SINCE=""
+		LASTSCAN=$(date +%s)
+		# 兜底：万一 netifd 状态和 UCI 不一致，把桥成员纠正回来
+		if inconsistent; then
+			log "WAN 口与 br-lan 成员冲突，重新下发"
+			set_role "$(uci -q get network.wan.device)"
+		fi
+		miss=$(bridge_missing)
+		[ -z "$miss" ] || {
+			log "桥成员缺失：$miss，重新下发"
+			set_role "$(uci -q get network.wan.device)"
+		}
+		sleep "$interval"
+		continue
+	fi
+
+	# 刚插上的口：直接尝试提成 WAN（摘口由 netifd 负责，不会和桥记账冲突）
+	if [ -n "$rising" ]; then
+		log "检测到新插入的有线口：$rising"
+		ubus -t 5 call network.interface.wan down >/dev/null 2>&1
+		if try_ports "$rising"; then
+			DOWN_SINCE=""
+			LASTSCAN=$(date +%s)
+			continue
+		fi
+	fi
+
+	[ -n "$DOWN_SINCE" ] || DOWN_SINCE=$(date +%s)
+	now=$(date +%s)
+	[ $((now - DOWN_SINCE)) -lt "$grace" ] && continue
+	# 配置自相矛盾，或 WAN 口根本没插线：立刻重扫，不受 rescan_interval 限制
+	if inconsistent || ! carrier "$(uci -q get network.wan.device)"; then
+		log "WAN 口异常（配置冲突或无载体），立即重扫"
+	else
+		[ $((now - LASTSCAN)) -lt "$rescan" ] && { sleep "$interval"; continue; }
+	fi
+
+	LASTSCAN=$now
+	log "WAN 无地址，开始全量扫描"
+	scan_all
+	DOWN_SINCE=""
+	sleep "$interval"
+done

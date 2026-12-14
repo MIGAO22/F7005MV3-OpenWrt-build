@@ -9,7 +9,51 @@
 | 默认地址 | LAN `http://192.168.1.1`（**root 默认无密码**，首次登录 LuCI 会让你设） |
 | bootweb | `http://192.168.9.1`（电脑需手工设 `192.168.9.2/24`，无 DHCP） |
 | NAND 布局（5 分区） | `u-boot 3M@0x0`（env @0x280000）、`others 2M@0x300000`、`parameter tags 2M@0x500000`、`kernel 16M@0x700000`、`ubi 233M@0x1700000` |
-| 已集成 | PassWall + PassWall2（TPROXY）、xray-core 26.7.28 + sing-box、USB 无线网卡驱动（RT3573 / AIC8800D80）、随身WiFi RNDIS 修复、手机 USB 共享、中文界面 |
+| 已集成 | **有线口 WAN/LAN 盲插**、PassWall + PassWall2（TPROXY）、xray-core 26.7.28 + sing-box、USB 无线网卡驱动（RT3573 / AIC8800D80）、随身WiFi RNDIS 修复、手机 USB 共享、中文界面 |
+
+---
+
+## 0. 本次新增：有线口 WAN/LAN 盲插（类似小米 AX3000T）
+
+**lan1~lan4 任意一个口接上级路由器都会自动变成 WAN，其余口自动归 LAN；网线换口时自动跟随。**
+
+实现：`/usr/sbin/port-blind` 守护进程（procd 服务 `port-blind`，START=97）+ `/etc/config/portblind`。
+
+工作方式：
+
+1. 平时只读 `/sys/class/net/lanN/carrier` 快照，**不摘口、不干扰 LAN**；
+2. 检测到某个口 carrier 0→1（刚插线）→ 立刻把它提成 `network.wan.device`，其余口写回 `network.@device[0].ports`，`ubus call network reload` 后点名 `network.interface.wan up`，拿到 DHCP 地址即定型；
+3. WAN 掉线超过 `down_grace` 秒 → 按 `wan_port`（上次成功的口）优先，依次把有载体的口提成 WAN 试探，谁拿到地址谁当 WAN；
+4. 所有口都没有上游 → 四口全部归 LAN 且 `network.wan.auto=0`（等价纯交换/AP 模式）。此时不受扫描限速：只要配置自相矛盾（WAN 口同时出现在 br-lan 列表里）或 WAN 口没载体，就立刻重扫纠偏。
+
+**关键实现约束（改这块代码前务必读）**：成员关系只能通过 UCI + netifd 修改。早期版本用 `ip link set ... master/nomaster` 手工摘口，会和 netifd 的桥成员记账打架，实测把 WAN 口留在了 br-lan 里——上级路由器两根线同时接进来就直接广播风暴。现在全部交给 netifd，插线到定型实测 1~4 秒。
+
+参与范围：
+
+| 接口 | 参与盲插 |
+| --- | --- |
+| lan1 ~ lan4 | ✅ |
+| `phyN-ap0`（USB 无线网卡 AP） | ❌ 始终留在 br-lan |
+| `wanusb`（随身WiFi / 手机 USB 共享，metric 30） | ❌ 独立兜底出口 |
+| `pon`（GPON） | ❌ |
+
+开关与调参：
+
+```bash
+uci set portblind.global.enabled='0'          # 完全关闭
+uci set portblind.global.mode='manual'        # 暂停自动改角色，按现有 network 配置跑
+uci set portblind.global.probe_timeout='12'   # 单个口等 DHCP 的秒数
+uci set portblind.global.down_grace='8'       # WAN 掉线多久后开始扫描
+uci set portblind.global.rescan_interval='300'# 无上游时两次全量扫描的最小间隔
+uci commit portblind && /etc/init.d/port-blind restart
+
+logread | grep port-blind      # 或 cat /tmp/port-blind.log
+uci show portblind             # 看当前认定的 wan_port
+```
+
+实测验收：把上级路由器网线在 lan1 / lan3 / lan4 之间来回拔插，日志依次出现
+`检测到新插入的有线口：lanX` → `尝试 lanX 作为 WAN` → `WAN 口 = lanX，其余归 LAN`，
+`br-lan` 成员与 UCI 始终一致，LAN 侧客户端（含手机）不断网，conntrack 出现 `ASSURED/ESTABLISHED`。
 
 ---
 
@@ -200,7 +244,9 @@ ls /www/luci-static/resources/view/wifistick/index.json 2>/dev/null; ls /www/luc
 11. **设备 busybox 缺工具**：没有 `wget`（用 `/bin/curl`）、没有 `stat`/`arping`/`head`；`scp` 必须加 `-O`（设备无 sftp-server），或直接用 `cat 文件 | ssh root@IP 'cat > 路径'`。
 12. **SSH 提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`** 是重刷后 host key 变了，属正常，加 `-o UserKnownHostsFile=/dev/null` 即可。
 13. **下载 Release 大文件**：单流会掉到 ~20KB/s 甚至卡死；分 6 段 `curl -L -r a-b` 并行 + 缺哪段补哪段可到 ~700KB/s。裸 URL 必须 `-L`。
-14. **GitHub 从国内链路常不可达**：`git push` 无法绑定源地址时，改用 `api.github.com` 的 blobs/trees/commits/refs 提交（删除条目也必须带 `mode`，否则 422）。
+14. **GitHub 从国内链路常不可达**：`git push` 无法绑定源地址时，改用 `api.github.com` 的 blobs/trees/commits/refs 提交（删除条目也必须带 `mode`，否则 422）。Release 资产上传走 `uploads.github.com`，同样要挑一条能出网的网卡。
+15. **改 br-lan 成员只能用 UCI + netifd**：手工 `ip link set <口> master/nomaster` 会和 netifd 的成员记账打架，出现“WAN 口仍在 br-lan 里”的状态，两根线同时接上级路由器就是广播风暴。
+16. **ash 的坑**：被调函数里不加 `local` 的循环变量会写回调用方的同名局部变量（实测把探测的网口名改成了 `/sys/class/net/br-lan/brif/phy0-ap0`，探测直接失效）。所有 helper 的循环变量必须 `local`。
 
 ---
 
@@ -261,6 +307,10 @@ files/usr/libexec/wifistick-status|agg   随身WiFi 状态采集 / 聚合上限�
 files/usr/sbin/aic8800-switch            AIC 网卡切换助手
 files/usr/sbin/usbwifi-normalize         无线配置收敛
 files/usr/share/luci/menu.d、rpcd/acl.d、www/.../wifistick/index.js  「网络 → 随身WiFi」页面
+files/etc/config/portblind         盲插开关与调参（enabled/mode/probe_timeout/down_grace/rescan_interval/wan_port）
+files/usr/sbin/port-blind          有线口 WAN/LAN 盲插守护进程
+files/etc/init.d/port-blind        盲插服务（procd，START=97）
+files/etc/uci-defaults/99-port-blind  首次开机启用盲插
 ```
 
 ---

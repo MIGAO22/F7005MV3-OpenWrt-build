@@ -1,0 +1,15 @@
+# 有线口 WAN/LAN 盲插（只作用于 lan1~lan4；无线口 phyN-ap0 与 wanusb 不参与）
+config global 'global'
+	option enabled '1'
+	# auto = 自动识别并分配；manual = 不再改动，按 /etc/config/network 现状运行
+	option mode 'auto'
+	# 单个口探测上游的等待秒数（udhcpc 发现超时）
+	option probe_timeout '10'
+	# 当前 WAN 掉线多久后开始扫描
+	option down_grace '12'
+	# 主循环轮询间隔（只读 carrier 快照，不摘口）
+	option scan_interval '10'
+	# 没有上游时，两次全量扫描的最小间隔，避免反复摘口把 LAN 闪断
+	option rescan_interval '300'
+	# 上次成功使用的 WAN 口，扫描时优先尝试
+	option wan_port 'lan4'
