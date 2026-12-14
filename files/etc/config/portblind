@@ -3,8 +3,12 @@ config global 'global'
 	option enabled '1'
 	# auto = 自动识别并分配；manual = 不再改动，按 /etc/config/network 现状运行
 	option mode 'auto'
-	# 单个口探测上游的等待秒数（udhcpc 发现超时）
+	# 单个口探测上游的等待秒数（DHCP 发现 / 静态地址生效的超时）
 	option probe_timeout '10'
+	# network.wan.proto='ppp'（PPPoE）时在 probe_timeout 之外追加的秒数。
+	# 实测本固件的 pppd 在口上没有 PPPoE 服务器时要 35 秒才报
+	# "Timeout waiting for PADO packets"，追加 30 秒才吃得到这个提前返回。
+	option ppp_extra '30'
 	# 当前 WAN 掉线多久后开始扫描
 	option down_grace '12'
 	# 主循环轮询间隔（只读 carrier 快照，不摘口）

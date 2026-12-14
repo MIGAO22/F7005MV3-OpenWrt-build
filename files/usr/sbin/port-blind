@@ -1,17 +1,27 @@
 #!/bin/sh
 # 有线口 WAN/LAN 盲插守护进程。
 #
-# 只处理 lan1~lan4：默认全部当 LAN，哪个口探测到上游（DHCP 能拿到地址）就把哪个口
-# 切成 WAN，其余口留在 br-lan；上游网线换到别的口时自动跟随。
+# 只处理 lan1~lan4：默认全部当 LAN，哪个口探测到上游就把哪个口切成 WAN，其余口留在
+# br-lan；上游网线换到别的口时自动跟随。
 # 无线口（phyN-ap0）与 USB 出口（wanusb）完全不参与，不会被改动。
+#
+# 支持三种上游（按 network.wan.proto 自适应，proto 本身不会被本脚本改动）：
+#   dhcp  —— 拿到 IPv4 地址即认定有上游（探测窗口 probe_timeout）
+#   ppp   —— PPPoE，能拨通即认定有上游；窗口放宽为 probe_timeout + ppp_extra，
+#            并从 pppd 日志区分“这个口没有 PPPoE 服务器”和“服务器在但账号被拒”，
+#            后者会把该口钉住（pin）停止轮拨，避免每轮把所有口重拨一遍
+#   static—— 拿到配置地址且配置的网关能 ping 通才算有上游（防止静态地址被误判）
 #
 # 实现原则：成员关系只通过 UCI + netifd 改，绝不手工 ip link set master/nomaster。
 # 手工摘口会和 netifd 的桥成员记账打架，实测会把 WAN 口留在 br-lan 里造成广播风暴。
 BR=br-lan
 LOGF=/tmp/port-blind.log
 CMAP=/tmp/port-blind.carrier
+PINF=/tmp/port-blind.pin
 DOWN_SINCE=""
 LASTSCAN=0
+PPP_MARK=""
+PPP_SEQ=0
 
 log() {
 	logger -t port-blind "$*" 2>/dev/null
@@ -31,6 +41,26 @@ carrier() { [ "$(cat /sys/class/net/$1/carrier 2>/dev/null)" = 1 ]; }
 
 devsec() {
 	uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='$BR'\$/\1/p" | head -1
+}
+
+wan_proto() {
+	local p
+	p=$(uci -q get network.wan.proto)
+	echo "${p:-dhcp}"
+}
+
+# 当前 WAN 配置下的探测窗口（秒）
+probe_window() {
+	local base extra
+	base=$(g probe_timeout); [ -n "$base" ] || base=12
+	if [ "$(wan_proto)" = "ppp" ]; then
+		# 实测无 PPPoE 服务器时 pppd 要 35s 才打 "Timeout waiting for PADO packets"，
+		# 窗口比它短就吃不到提前返回，所以默认给足 10+30。
+		extra=$(g ppp_extra); [ -n "$extra" ] || extra=30
+		echo $((base + extra))
+	else
+		echo "$base"
+	fi
 }
 
 # uci 里该在桥里但实际不在的口
@@ -57,12 +87,59 @@ inconsistent() {
 	return 1
 }
 
+# 静态地址本身不能证明有上游，还要网关可达
+gw_reachable() {
+	local gw
+	case "$(wan_proto)" in
+	static) ;;
+	*) return 0 ;;
+	esac
+	gw=$(uci -q get network.wan.gateway | tr -d "'")
+	case "$gw" in
+	''|0.0.0.0|'*'|auto) return 0 ;;
+	esac
+	ping -c 1 -W 2 "$gw" >/dev/null 2>&1
+}
+
 wan_healthy() {
 	local st
 	st=$(ubus -t 5 call network.interface.wan status 2>/dev/null)
 	[ -n "$st" ] || return 1
 	[ "$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)" = true ] || return 1
-	[ -n "$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)" ]
+	[ -n "$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)" ] || return 1
+	gw_reachable
+}
+
+# 设备上的 logread 是环形缓冲（实测满 1268 行后每加一行就丢一行），用“行数基线”
+# 切新日志在缓冲饱和后只会看到最后一行，必须用唯一标记定位本次探测之后的消息。
+mark_ppp_log() {
+	PPP_SEQ=$((PPP_SEQ + 1))
+	PPP_MARK="pbprobe-$(date +%s)-$PPP_SEQ"
+	logger -t port-blind "$PPP_MARK proto=$(wan_proto)" 2>/dev/null
+}
+
+# 标记之后产生的日志；标记已被挤掉时返回空（宁可等满窗口也不误判）
+ppp_new_log() {
+	[ -n "$PPP_MARK" ] || return 0
+	logread 2>/dev/null | awk -v m="$PPP_MARK" 'index($0, m){f=1} f' | tail -40
+}
+
+# 输出 auth（对端有 PPPoE 服务器但拒绝账号）、noac（没服务器）、或空
+dial_reason() {
+	local txt
+	[ "$(wan_proto)" = "ppp" ] || return 0
+	txt=$(ppp_new_log | grep -iE \
+		'pppd|PADO|PADI|PADT|peer did not|authenticat|PAP-NA|CHAP-NA|login incorrect' | tail -20)
+	[ -n "$txt" ] || return 0
+	echo "$txt" | grep -qiE 'authenticat.*(fail|failure|rejected)|PAP-NA|CHAP-NA|login incorrect|peer did not (agree|respond to) our' && {
+		echo auth
+		return 0
+	}
+	echo "$txt" | grep -qiE 'Timeout waiting for PADO|Unable to complete PPPoE Discovery|no (PADO|PPPoE) .*found|PADI.*(timeout|fail)' && {
+		echo noac
+		return 0
+	}
+	return 0
 }
 
 # 把 $1 设为 WAN 口（none = 没有上游，四口全归 LAN），其余有线口留在 br-lan
@@ -92,34 +169,63 @@ set_role() {
 	/usr/libexec/zx279133-wan-ports >/dev/null 2>&1
 	ubus call network reload >/dev/null 2>&1
 	[ "$auto" = 1 ] || return 0
+	# 拨号类接口要按新口重新起 pppd，先清掉上一轮的日志基线
+	[ "$(wan_proto)" = "ppp" ] && mark_ppp_log
 	# reload 不会把之前显式 down 过的口再拉起来，必须点名 up
 	ubus -t 5 call network.interface.wan up >/dev/null 2>&1
 	ubus -t 5 call network.interface.wan6 up >/dev/null 2>&1
 	return 0
 }
 
+# 返回 0=已通、1=不通、2=对端有服务器但账号被拒
 wait_wan() {
-	local i=0 n=$1
+	local i=0 n=$1 r
 	while [ $i -lt "$n" ]; do
 		wan_healthy && return 0
+		r=$(dial_reason)
+		[ "$r" = "auth" ] && return 2
+		[ "$r" = "noac" ] && return 1
 		sleep 1
 		i=$((i + 1))
 	done
 	return 1
 }
 
-# 依次把候选口提成 WAN 试；成功返回 0
+clear_pin() { rm -f $PINF 2>/dev/null; }
+
+# 已钉住的口：仍插着线就保持现状，不再轮拨
+pinned_port() {
+	local p
+	[ -f $PINF ] || return 1
+	p=$(head -1 $PINF 2>/dev/null)
+	[ -n "$p" ] || { clear_pin; return 1; }
+	carrier "$p" || { clear_pin; return 1; }
+	echo "$p"
+}
+
+# 依次把候选口提成 WAN 试；0 = 已定型（含钉住），1 = 都不通
 try_ports() {
-	local list=$1 p
+	local list=$1 p rc win
+	win=$(probe_window)
 	for p in $list; do
 		[ -e "/sys/class/net/$p" ] || continue
 		carrier "$p" || continue
-		log "尝试 $p 作为 WAN"
+		log "尝试 $p 作为 WAN（等待 ${win}s，proto=$(wan_proto)）"
 		set_role "$p" || return 1
-		if wait_wan "${PROBE_TIMEOUT:-12}"; then
+		wait_wan "$win"
+		rc=$?
+		if [ "$rc" = 0 ]; then
+			clear_pin
 			uci set portblind.global.wan_port="$p"
 			uci commit portblind
 			log "WAN 口 = $p，其余归 LAN"
+			return 0
+		fi
+		if [ "$rc" = 2 ]; then
+			echo "$p" > $PINF
+			uci set portblind.global.wan_port="$p"
+			uci commit portblind
+			log "$p 上有 PPPoE 服务器应答但拒绝了账号/密码，已钉住 $p 停止轮拨（改完账号重启 port-blind 即可）"
 			return 0
 		fi
 		log "$p 无上游"
@@ -130,13 +236,14 @@ try_ports() {
 # 没有上游：四个口全部当 LAN，wan 不自动启动（等价纯交换/AP 模式）
 all_lan() {
 	[ "$(uci -q get network.wan.auto)" = "0" ] && [ -z "$(bridge_missing)" ] && return 0
+	clear_pin
 	set_role none
 	log "未检测到上游，四个口全部作为 LAN"
 }
 
 # 记录 carrier 快照，输出本次“刚刚插上”的口（0→1 边沿）
 rising_ports() {
-	local p cur prev out="" line
+	local p cur prev out=""
 	[ -f $CMAP ] || {
 		for p in $(ports); do
 			if carrier "$p"; then echo "$p=1" >> $CMAP; else echo "$p=0" >> $CMAP; fi
@@ -175,11 +282,26 @@ scan_all() {
 	return 1
 }
 
+# ---- PORT-BLIND-FUNCS-END ----（子命令与主循环从这行以后，可单独抽函数段做测试）
+if [ "$1" = "status" ]; then
+	echo "proto        = $(wan_proto)"
+	echo "探测窗口     = $(probe_window)s"
+	echo "wan.device   = $(uci -q get network.wan.device)"
+	echo "wan.auto     = $(uci -q get network.wan.auto)"
+	echo "wan 健康     = $(wan_healthy && echo yes || echo no)"
+	echo "记忆 WAN 口  = $(g wan_port)"
+	echo "钉住的口     = $(pinned_port || echo 无)"
+	echo "br-lan(uci)  = $(ds=$(devsec); uci -q get "network.$ds.ports" | tr -d "'")"
+	echo "br-lan(实际) = $(ls /sys/class/net/$BR/brif/ 2>/dev/null | tr '\n' ' ')"
+	echo "carrier      = $(for p in $(ports); do printf '%s=%s ' "$p" "$(cat /sys/class/net/$p/carrier 2>/dev/null)"; done)"
+	[ -f $LOGF ] && { echo "--- 最近日志 ---"; tail -8 $LOGF; }
+	exit 0
+fi
+
 while :; do
 	sleep 2
 	[ "$(g enabled)" = "1" ] || continue
 	[ "$(g mode)" = "auto" ] || continue
-	PROBE_TIMEOUT=$(g probe_timeout); [ -n "$PROBE_TIMEOUT" ] || PROBE_TIMEOUT=12
 	rescan=$(g rescan_interval); [ -n "$rescan" ] || rescan=300
 	grace=$(g down_grace); [ -n "$grace" ] || grace=8
 	interval=$(g scan_interval); [ -n "$interval" ] || interval=10
@@ -203,15 +325,22 @@ while :; do
 		continue
 	fi
 
-	# 刚插上的口：直接尝试提成 WAN（摘口由 netifd 负责，不会和桥记账冲突）
+	# 刚插上的口优先，插新线时解除钉住状态
 	if [ -n "$rising" ]; then
 		log "检测到新插入的有线口：$rising"
+		clear_pin
 		ubus -t 5 call network.interface.wan down >/dev/null 2>&1
 		if try_ports "$rising"; then
 			DOWN_SINCE=""
 			LASTSCAN=$(date +%s)
 			continue
 		fi
+	fi
+
+	# 账号被拒：保持现状等用户改配置，不反复重拨
+	if pinned_port >/dev/null; then
+		sleep "$interval"
+		continue
 	fi
 
 	[ -n "$DOWN_SINCE" ] || DOWN_SINCE=$(date +%s)
@@ -225,7 +354,7 @@ while :; do
 	fi
 
 	LASTSCAN=$now
-	log "WAN 无地址，开始全量扫描"
+	log "WAN 未就绪，开始全量扫描"
 	scan_all
 	DOWN_SINCE=""
 	sleep "$interval"

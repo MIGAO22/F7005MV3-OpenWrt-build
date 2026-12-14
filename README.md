@@ -37,18 +37,53 @@
 | `wanusb`（随身WiFi / 手机 USB 共享，metric 30） | ❌ 独立兜底出口 |
 | `pon`（GPON） | ❌ |
 
+上游类型自适应（看 `network.wan.proto`，盲插**不会**改你的协议、账号、密码）：
+
+| WAN 协议 | 判定“这个口有上游”的依据 | 探测窗口 |
+| --- | --- | --- |
+| `dhcp`（出厂默认） | netifd 状态 `up` 且拿到 IPv4 | `probe_timeout` |
+| `ppp`（PPPoE 拨号） | 拨通并拿到 IPv4 | `probe_timeout + ppp_extra`（默认 40s，见下） |
+| `static`（静态 IP） | 有地址**且**配置的网关 ping 得通（静态地址本身不能证明有上游） | `probe_timeout` |
+| `none` | 接口 up 即可 | `probe_timeout` |
+
+PPPoE 额外做了两件事：
+
+- **区分“这个口没有 PPPoE 服务器”和“服务器在但账号被拒”**，判据来自 pppd 日志：
+  `Timeout waiting for PADO packets` → 换下一个口，不用等满窗口；
+  `PAP/CHAP authentication failed` → 说明**这个口就是上游口**，只是账号/密码不对，于是把它钉住
+  （`/tmp/port-blind.pin`）停止轮拨，改完账号 `uci commit network && /etc/init.d/port-blind restart` 即可。
+  没有这一步的话，密码写错会让守护进程每轮把四个口各重拨一遍（每次几十秒），反复闪断。
+- 固件已带 `kmod-pppoe` + `ppp` + `ppp-mod-pppoe`（`/usr/lib/pppd/2.5.2/pppoe.so`）+ `/lib/netifd/proto/ppp.sh`
+  + `luci-proto-ppp`，在 LuCI「网络 → 接口 → WAN」把协议改成 PPPoE 填账号即可，插哪个 lan 口都能拨。
+  注意：这台机没有 `pppoe-discovery`/`pbs` 这类发现工具，所以无法“先抓 PADI 再决定试哪个口”，只能顺序试拨。
+
+实机量过的 PPPoE 时间线（2026-12-15，在没有 PPPoE 服务器的口上直接跑
+`pppd nodetach debug plugin /usr/lib/pppd/2.5.2/pppoe.so nic-lan4 …`）：
+`01:56:24` 起 pppd → PADI 在 0/5/15/25 秒各发一次 → **第 35 秒** syslog 才出现
+`Timeout waiting for PADO packets` + `Unable to complete PPPoE Discovery phase 1` → `Exit.`。
+这就是 `ppp_extra` 默认给到 30 秒的原因；窗口比 35 秒短就只能白等满窗口，拿不到提前返回。
+另外这台机上 `wan` 用 DHCP 正常工作的同时，在同一个口上另起一个 pppd 拨号不会打断它（拨完自动退出）。
+
+“账号被拒”这条分支的判据是 pppd 2.5.2 的固定文案（`PAP authentication failed` /
+`CHAP authentication failure` / `login incorrect`），本机没有可用的 PPPoE 服务器，
+**没有实测过真实 AC 的拒绝报文**；最坏情况是识别不出来、退回“这个口无上游”继续换口，
+不会把网络搞坏。真机遇到时看 `logread | grep pppd` 即可确认。
+
 开关与调参：
 
 ```bash
 uci set portblind.global.enabled='0'          # 完全关闭
 uci set portblind.global.mode='manual'        # 暂停自动改角色，按现有 network 配置跑
 uci set portblind.global.probe_timeout='12'   # 单个口等 DHCP 的秒数
+uci set portblind.global.ppp_extra='15'       # PPPoE 在 probe_timeout 之外追加的秒数
 uci set portblind.global.down_grace='8'       # WAN 掉线多久后开始扫描
 uci set portblind.global.rescan_interval='300'# 无上游时两次全量扫描的最小间隔
 uci commit portblind && /etc/init.d/port-blind restart
 
+/usr/sbin/port-blind status     # 一眼看全：协议/窗口/wan口/健康/钉住的口/br-lan实际成员/carrier
 logread | grep port-blind      # 或 cat /tmp/port-blind.log
 uci show portblind             # 看当前认定的 wan_port
+rm -f /tmp/port-blind.pin      # 解除“账号被拒”的钉住状态
 ```
 
 实测验收：把上级路由器网线在 lan1 / lan3 / lan4 之间来回拔插，日志依次出现
@@ -246,7 +281,9 @@ ls /www/luci-static/resources/view/wifistick/index.json 2>/dev/null; ls /www/luc
 13. **下载 Release 大文件**：单流会掉到 ~20KB/s 甚至卡死；分 6 段 `curl -L -r a-b` 并行 + 缺哪段补哪段可到 ~700KB/s。裸 URL 必须 `-L`。
 14. **GitHub 从国内链路常不可达**：`git push` 无法绑定源地址时，改用 `api.github.com` 的 blobs/trees/commits/refs 提交（删除条目也必须带 `mode`，否则 422）。Release 资产上传走 `uploads.github.com`，同样要挑一条能出网的网卡。
 15. **改 br-lan 成员只能用 UCI + netifd**：手工 `ip link set <口> master/nomaster` 会和 netifd 的成员记账打架，出现“WAN 口仍在 br-lan 里”的状态，两根线同时接上级路由器就是广播风暴。
-16. **ash 的坑**：被调函数里不加 `local` 的循环变量会写回调用方的同名局部变量（实测把探测的网口名改成了 `/sys/class/net/br-lan/brif/phy0-ap0`，探测直接失效）。所有 helper 的循环变量必须 `local`。
+16. **ash 的坑**：被调函数里不加 `local` 的循环变量会写回调用方的同名局部变量（实测把探测的网口名改成了 `/sys/class/net/br-lan/brif/phy0-ap0`，探测直接失效）。所有 helper 的循环变量必须 `local`。另外 `$((date +%s))` 是**算术式**（会报 arithmetic syntax error），要写 `$(date +%s)`。
+17. **`logread` 是环形缓冲**：实测本机饱和在 1268 行，之后每写一行就挤掉最旧一行，总行数不再增长。所以“先记行数、再看新增”这种基线法在缓冲饱和后只会拿到最后一行，判定必然漏。要按时间切片就用唯一标记行（`logger -t port-blind "pbprobe-<ts>-<seq>"` + `awk 'index($0,m){f=1} f'`），标记被挤掉时宁可当成“无新日志”也不要误判。
+18. **PPPoE 判定别指望即时**：口上没有服务器时 pppd 要 **35 秒**才报 `Timeout waiting for PADO packets` / `Unable to complete PPPoE Discovery phase 1`，窗口比它短就白等满窗还拿不到结论；这台机也没有 `pppoe-discovery`/`pbs`，无法先抓 PADI 预筛，只能顺序试拨。
 
 ---
 
