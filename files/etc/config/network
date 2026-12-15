@@ -4,8 +4,6 @@ config interface 'loopback'
 	list ipaddr '127.0.0.1/8'
 
 config globals 'globals'
-	option dhcp_default_duid '0004b0648dfd915e4d14b50b52833a6985d7'
-	option ula_prefix 'fd74:3c28:a7e0::/48'
 	option packet_steering '0'
 
 config device
@@ -15,7 +13,6 @@ config device
 	list ports 'lan2'
 	list ports 'lan3'
 	option vlan_filtering '0'
-	option macaddr '82:88:00:e6:bd:ee'
 
 config interface 'lan'
 	option device 'br-lan'
